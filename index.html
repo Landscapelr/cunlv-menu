@@ -116,6 +116,11 @@ td .orig{font-size:11px;color:#999;margin-left:4px}
 .portion .p-btn{padding:5px 14px;font-size:13px;border:1px solid var(--border);border-radius:16px;background:#fff;cursor:pointer;color:var(--text)}
 .portion .p-btn.active{background:var(--green);border-color:var(--green);color:#fff;font-weight:700}
 .portion .p-btn:hover{border-color:var(--green)}
+.portion .p-custom{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap;font-size:13px;color:var(--text);padding-left:8px;border-left:1px dashed var(--border)}
+.portion .p-custom select,.portion .p-custom input{padding:4px 6px;font-size:13px;border:1px solid var(--border);border-radius:6px;background:#fff;color:var(--text)}
+.portion .p-custom input{width:68px;text-align:right}
+.portion .p-custom button{padding:4px 12px;font-size:13px;border:1px solid var(--green);border-radius:16px;background:var(--green);color:#fff;cursor:pointer;font-weight:700}
+.portion .p-custom button:hover{background:#1e8449}
 /* ===== 冰箱选材面板 ===== */
 .fridge-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px}
 .fridge-head h3{font-size:18px;color:var(--text)}
@@ -350,9 +355,27 @@ footer{max-width:1100px;margin:0 auto 30px;padding:0 20px;font-size:12px;color:v
     if(!amount) return '';
     if(factor===1) return amount;
     var s=amount.replace(/[零一二三四五六七八九十两半]/g,function(c){return CN_NUM[c]!==undefined?String(CN_NUM[c]):c;});
-    s=s.replace(/(\d+)\s*\/\s*(\d+)/g,function(m,a,b){return fmtNum(parseFloat(a)/parseFloat(b)*factor);});
-    s=s.replace(/(\d+(?:\.\d+)?)/g,function(m){return fmtNum(parseFloat(m)*factor);});
+    s=s.replace(/(\d+)\s*又\s*(\d+)\s*\/\s*(\d+)|(\d+)\s*\/\s*(\d+)|(\d+(?:\.\d+)?)/g,function(m,a,b,c,d,e,f){
+      if(a!==undefined) return fmtNum((parseFloat(a)+parseFloat(b)/parseFloat(c))*factor);
+      if(d!==undefined) return fmtNum(parseFloat(d)/parseFloat(e)*factor);
+      return fmtNum(parseFloat(f)*factor);
+    });
     return s;
+  }
+  // 从用量文本中解析基准克重（支持 克/g/kg/千克/公斤/斤/两）
+  function parseGrams(amount){
+    if(!amount) return 0;
+    var s=String(amount);
+    var re=/(\d+(?:\.\d+)?)\s*(千克|公斤|kg|克|g|斤|两)/gi, m, best=0;
+    while((m=re.exec(s))!==null){
+      var n=parseFloat(m[1]), u=m[2].toLowerCase(), g=0;
+      if(u==='千克'||u==='公斤'||u==='kg') g=n*1000;
+      else if(u==='斤') g=n*500;
+      else if(u==='两') g=n*50;
+      else g=n;
+      if(g>0){best=g;break;}
+    }
+    return best;
   }
 
   /* ==================== 收藏 ==================== */
@@ -565,7 +588,7 @@ footer{max-width:1100px;margin:0 auto 30px;padding:0 20px;font-size:12px;color:v
   });
 
   /* ==================== 界面状态 ==================== */
-  var state={kw:'',meat:0,ing:0,method:0,portion:1,favOnly:false};
+  var state={kw:'',meat:0,ing:0,method:0,portion:1,custom:null,dish:null,favOnly:false};
 
   // 统计
   var ingSet={},tagSet={};
@@ -655,11 +678,31 @@ footer{max-width:1100px;margin:0 auto 30px;padding:0 20px;font-size:12px;color:v
   function openModal(r){
     document.getElementById('fridge-btn').classList.remove('active');
     var m=document.getElementById('modal');
+    // 切换菜谱时清除上一道菜的自定义克重
+    if(state.custom && state.custom.dish!==r.dish_name){state.custom=null;state.portion=1;}
     // 份量选择器
+    var custom=state.custom;
     var portionBtns=[0.5,1,1.5,2,3].map(function(f){
       var label=f===1?'1倍（原配方）':f+'倍';
-      return '<button class="p-btn'+(state.portion===f?' active':'')+'" data-f="'+f+'">'+label+'</button>';
+      return '<button class="p-btn'+(!custom && state.portion===f?' active':'')+'" data-f="'+f+'">'+label+'</button>';
     }).join('');
+    var portionIngs=[];
+    (r.ingredients||[]).forEach(function(x,i){var g=parseGrams(x.amount||'');if(g>0)portionIngs.push({i:i,name:x.name,g:g});});
+    var customHtml='';
+    if(portionIngs.length){
+      var opts=portionIngs.map(function(o){
+        return '<option value="'+o.i+'"'+(custom&&custom.idx===o.i?' selected':'')+'>'+esc(o.name)+'（原'+fmtNum(o.g)+'克）</option>';
+      }).join('');
+      var applied='';
+      if(custom){
+        var ci=null;for(var k=0;k<portionIngs.length;k++){if(portionIngs[k].i===custom.idx)ci=portionIngs[k];}
+        if(ci) applied='<span class="p-hint">✅ 已按 '+esc(ci.name)+' '+fmtNum(custom.grams)+'克 ≈ '+fmtNum(state.portion)+'倍 换算</span>';
+      }
+      customHtml='<span class="p-custom"><span>自定义：</span>'+
+        '<select id="portion-ing" title="选择按哪种食材的克重换算">'+opts+'</select>'+
+        '<input id="portion-grams" type="number" min="1" step="1" inputmode="decimal" placeholder="克" value="'+(custom?esc(custom.grams):'')+'">克'+
+        '<button type="button" id="portion-apply">按克重换算</button>'+applied+'</span>';
+    }
     var ingRows=(r.ingredients||[]).map(function(x){return ingRowHtml(x,state.portion)}).join('');
     var stepHtml=(r.steps||[]).map(function(s){
       return '<div class="step-item"><div class="step-num">'+s.order+'</div><div class="step-body">'+
@@ -678,17 +721,34 @@ footer{max-width:1100px;margin:0 auto 30px;padding:0 20px;font-size:12px;color:v
       ' <button id="fav-modal-btn" class="'+(isFav(r.dish_name)?'on':'')+'">'+(isFav(r.dish_name)?'★ 已收藏':'☆ 收藏')+'</button></div>'+
       '<div class="m-section"><h4>📋 食材准备</h4>'+
       '<div class="portion"><span class="p-label">🍽️ 份量</span>'+
-      portionBtns+'<span class="p-hint">按比例自动换算用量（1倍=村驴原配方，约2-3人份）</span></div>'+
+      portionBtns+customHtml+'<span class="p-hint">按比例自动换算用量（1倍=村驴原配方，约2-3人份）</span></div>'+
       '<table style="margin-top:10px"><tr><th>食材</th><th>用量</th><th>备注</th></tr>'+ingRows+'</table></div>'+
       '<div class="m-section"><h4>👩‍🍳 做法步骤</h4>'+stepHtml+'</div>'+
       tipsHtml+video;
     // 份量按钮事件
     m.querySelectorAll('.p-btn').forEach(function(btn){
       btn.addEventListener('click',function(){
+        state.custom=null;
         state.portion=parseFloat(btn.getAttribute('data-f'));
         openModal(r);
       });
     });
+    // 自定义克重换算：倍率 = 输入克重 ÷ 所选食材在原配方中的克重
+    function applyCustom(){
+      var sel=m.querySelector('#portion-ing'), inp=m.querySelector('#portion-grams');
+      if(!sel||!inp) return;
+      var idx=parseInt(sel.value,10), ing=(r.ingredients||[])[idx];
+      var base=parseGrams(ing?ing.amount:'');
+      var grams=parseFloat(inp.value);
+      if(!(base>0)){alert('该食材没有可用的克重基准');return;}
+      if(!(grams>0)){alert('请输入大于 0 的克重');inp.focus();return;}
+      state.portion=grams/base;
+      state.custom={dish:r.dish_name,idx:idx,grams:grams};
+      openModal(r);
+    }
+    var pApply=m.querySelector('#portion-apply'), pGrams=m.querySelector('#portion-grams');
+    if(pApply) pApply.addEventListener('click',applyCustom);
+    if(pGrams) pGrams.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();applyCustom();}});
     // 收藏按钮事件
     m.querySelector('#fav-modal-btn').addEventListener('click',function(){
       toggleFav(r.dish_name);
