@@ -8,11 +8,13 @@
 说明:
     1) 归一化(ings_norm)把食材变体合并为标准名（手枪鸡腿→鸡腿、五花肉馅→肉馅），
        供网页"冰箱选材"功能做精确匹配。归一化规则见 norms.py（两脚本共用）。
-    2) 数据来源有两层：上游 Cunlv-Skill 的 recipe_db.jsonl（主库）+
+    2) 食材用量单位统一为克：斤/两/千克/公斤/kg/g → 克（如 半斤→250克、1千克→1000克）。
+       水类（清水/温水/热水/凉水/开水/冰水等）例外：原用毫升/ml 的沿用毫升，原文字用克/g 的用克。
+    3) 数据来源有两层：上游 Cunlv-Skill 的 recipe_db.jsonl（主库）+
        本仓库 data/recipe_db_extra.jsonl（补充库，字段/格式与上游完全一致）。
        合并时按 video_bvid 去重，主库优先——上游以后补齐了同一条，本地补充条目自动失效。
 """
-import json, os, collections, sys
+import json, os, collections, sys, re
 from datetime import date
 import norms
 
@@ -88,6 +90,102 @@ if os.path.exists(DST):
             f"[中止] 新结果 {len(recipes)} 道，比现有 {_old_n} 道少 10% 以上，疑似数据源不完整。\n"
             f"如果确实要减少菜谱，请先手动确认，或临时删除 data/recipes.js 后重跑。"
         )
+
+# ===== 用量单位统一：斤/两/千克/公斤/kg/g → 克 =====
+CN_DIG = {'零': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+
+
+def _cn2num(s):
+    s = s.strip()
+    if s == '半':
+        return 0.5
+    if '十' in s:
+        a, _, b = s.partition('十')
+        tens = CN_DIG.get(a, 1) if a else 1
+        ones = CN_DIG.get(b, 0) if b else 0
+        return tens * 10 + ones
+    if len(s) == 1:
+        return CN_DIG.get(s)
+    return None
+
+
+def _fmt(n):
+    if abs(n - round(n)) < 1e-9:
+        return str(int(round(n)))
+    return ('%.4f' % n).rstrip('0').rstrip('.')
+
+
+_UNIT_NUM = r'(\d+(?:\.\d+)?|[一二两三四五六七八九十半]+)'
+_CN_NUM_NO_LIANG = r'(\d+(?:\.\d+)?|[一二三四五六七八九十半]+)'
+
+
+def normalize_amount_units(text):
+    if not text:
+        return text
+    s = str(text)
+    # 1) 千克/公斤/kg -> 克（含区间）
+    s = re.sub(r'(\d+(?:\.\d+)?)\s*([-~～])\s*(\d+(?:\.\d+)?)\s*(?:千克|公斤|kg|KG|Kg)',
+               lambda m: _fmt(float(m.group(1)) * 1000) + m.group(2) + _fmt(float(m.group(3)) * 1000) + '克', s)
+    s = re.sub(r'(\d+(?:\.\d+)?)\s*(?:千克|公斤|kg|KG|Kg)',
+               lambda m: _fmt(float(m.group(1)) * 1000) + '克', s)
+    # 2) X斤Y两（如 5斤4两）
+    s = re.sub(r'(\d+(?:\.\d+)?)斤(\d+(?:\.\d+)?)两',
+               lambda m: _fmt((float(m.group(1)) + float(m.group(2)) / 10.0) * 500) + '克', s)
+    # 3) 一斤二三两 口语区间
+    s = s.replace('一斤二三两', '600~650克')
+    # 4) 数字区间 + 斤（1.5-1.8斤 / 8-9斤 / 4~5斤）
+    s = re.sub(r'(\d+(?:\.\d+)?)\s*([-~～])\s*(\d+(?:\.\d+)?)\s*斤',
+               lambda m: _fmt(float(m.group(1)) * 500) + m.group(2) + _fmt(float(m.group(3)) * 500) + '克', s)
+    # 5) 数字/中文数字 + 斤（半/多/多一点）
+    def _jin(m):
+        raw, extra = m.group(1), m.group(2) or ''
+        n = float(raw) if re.match(r'^\d', raw) else _cn2num(raw)
+        if n is None:
+            return m.group(0)
+        if extra == '半':
+            return _fmt((n + 0.5) * 500) + '克'
+        if extra == '多':
+            return _fmt(n * 500) + '多克'
+        return _fmt(n * 500) + '克' + extra
+    s = re.sub(_UNIT_NUM + r'斤(半|多一点|多)?', _jin, s)
+    # 6) 数字/中文数字+两（如 2两、二两、八两、半两）→ 克
+    def _liang(m):
+        raw = m.group(1)
+        n = float(raw) if re.match(r'^\d', raw) else _cn2num(raw)
+        return m.group(0) if n is None else _fmt(n * 50) + '克'
+    s = re.sub(_CN_NUM_NO_LIANG + r'两', _liang, s)
+    # 7) g/G -> 克（不动 kg，已在上一步处理）
+    s = re.sub(r'(\d+(?:\.\d+)?)\s*[gG](?![a-zA-Z])', lambda m: m.group(1) + '克', s)
+    # 7b) ml/mL -> 毫升（统一写法，毫升不转克）
+    s = re.sub(r'(\d+(?:\.\d+)?)\s*(?:ml|mL|ML|Ml)(?![a-zA-Z])', r'\1毫升', s)
+    # 8) 毫升/ ml 括号里重复的克重：3500ml（3500克，约6瓶） -> 3500ml（约6瓶）
+    s = re.sub(r'(\d+(?:\.\d+)?)(ml|毫升)\s*[（(]\1克(?:[，,]\s*([^（）()]*))?[）)]',
+               lambda m: m.group(1) + m.group(2) + (('（' + m.group(3) + '）') if m.group(3) else ''), s)
+    # 9) 重复克重：X克/X克、约X克/X克、4000-4500克（4000-4500克）
+    s = re.sub(r'(\d+(?:\.\d+)?克)\s*[/／]\s*\1', r'\1', s)
+    s = re.sub(r'约?(\d+(?:\.\d+)?克)\s*[/／]\s*约?\1', r'\1', s)
+    s = re.sub(r'(\d+(?:\.\d+)?(?:[-~～]\d+(?:\.\d+)?)?)克\s*[（(]\1克[）)]', r'\1克', s)
+
+    # 10) 主值 X克（[约]X克[，备注]） -> X克（备注）
+    def _clean_paren(m):
+        base, inner = m.group(1), m.group(2)
+        parts = re.split(r'[，,]\s*', inner, maxsplit=1)
+        head = parts[0].strip().lstrip('约').replace(' ', '')
+        tail = parts[1] if len(parts) > 1 else ''
+        head = re.sub(r'(\d+(?:\.\d+)?)克\s*[/／]\s*\1克', r'\1克', head)
+        nums = re.findall(r'\d+(?:\.\d+)?', head)
+        if nums and all(abs(float(x) - float(base)) < 1e-6 for x in nums) and '克' in head and not re.search(r'[^\d.克/／ ]', head):
+            return base + '克' + (('（' + tail + '）') if tail else '')
+        return m.group(0)
+    for _ in range(3):
+        s = re.sub(r'(\d+(?:\.\d+)?)克\s*[（(]([^（）()]*)[）)]', _clean_paren, s)
+    return s
+
+# 统一用量单位（只改 ingredients[].amount）
+for r in recipes:
+    for x in r.get("ingredients", []):
+        if x.get("amount"):
+            x["amount"] = normalize_amount_units(x["amount"])
 
 # 加 id + 归一化字段
 for i, r in enumerate(recipes, 1):
